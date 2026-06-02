@@ -1,0 +1,144 @@
+#!/bin/bash
+set -euo pipefail
+
+# ─────────────────────────────────────────────
+# setup-waydroid — Waydroid 环境搭建脚本
+# 适用于 Arch Linux + Rust binder (设备号 242) + GRUB
+# ─────────────────────────────────────────────
+
+RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'; NC='\033[0m'
+ok()    { echo -e "  ${GREEN}✓${NC} $1"; }
+info()  { echo -e "  ${CYAN}→${NC} $1"; }
+warn()  { echo -e "  ${YELLOW}⚠${NC} $1"; }
+fail()  { echo -e "  ${RED}✗${NC} $1"; exit 1; }
+
+section() {
+  echo
+  echo -e "${CYAN}══════════════════════════════════════════${NC}"
+  echo -e "${CYAN}  $1${NC}"
+  echo -e "${CYAN}══════════════════════════════════════════${NC}"
+}
+
+# ── Step 1: 检查内核参数 ─────────────────────
+section "1/6 — 检查内核 Rust binder 驱动"
+
+if zgrep -q 'CONFIG_ANDROID_BINDER_IPC_RUST=y' /proc/config.gz 2>/dev/null; then
+  ok "Rust binder 驱动已内建"
+else
+  fail "未检测到内核 Rust binder 驱动，请确认使用 linux-lts 或 linux 内核"
+fi
+
+if cat /proc/devices | grep -q '242 rust_binder'; then
+  ok "Rust binder 已注册 (主设备号 242)"
+else
+  fail "Rust binder 未注册到内核"
+fi
+
+# ── Step 2: 创建 binder 设备节点 ────────────
+section "2/6 — 创建 binder 设备节点"
+
+BINDER_MAJOR=242
+if [ -e /dev/binder ]; then
+  ok "/dev/binder 已存在"
+else
+  sudo mknod /dev/binder c $BINDER_MAJOR 0
+  sudo chmod 666 /dev/binder
+  ok "/dev/binder 创建成功"
+fi
+
+if [ -e /dev/hwbinder ]; then
+  ok "/dev/hwbinder 已存在"
+else
+  sudo mknod /dev/hwbinder c $BINDER_MAJOR 1
+  sudo chmod 666 /dev/hwbinder
+  ok "/dev/hwbinder 创建成功"
+fi
+
+if [ -e /dev/vndbinder ]; then
+  ok "/dev/vndbinder 已存在"
+else
+  sudo mknod /dev/vndbinder c $BINDER_MAJOR 2
+  sudo chmod 666 /dev/vndbinder
+  ok "/dev/vndbinder 创建成功"
+fi
+
+# ── Step 3: 配置开机自动创建设备节点 ────────
+section "3/6 — 配置开机自动创建"
+
+TMPFILES_CONF="/etc/tmpfiles.d/rust-binder.conf"
+if [ -f "$TMPFILES_CONF" ]; then
+  ok "tmpfiles 配置已存在"
+else
+  cat <<'EOF' | sudo tee "$TMPFILES_CONF" >/dev/null
+# Waydroid binder devices — Rust binder driver (major 242)
+c /dev/binder    0666 root root 242 0
+c /dev/hwbinder  0666 root root 242 1
+c /dev/vndbinder 0666 root root 242 2
+EOF
+  ok "已写入 $TMPFILES_CONF（每次开机自动创建）"
+  sudo systemd-tmpfiles --create "$TMPFILES_CONF" 2>/dev/null || true
+fi
+
+# ── Step 4: 清理无用的 binder_linux-dkms ────
+section "4/6 — 清理遗留的 DKMS 模块"
+
+if pacman -Qs binder_linux-dkms >/dev/null 2>&1; then
+  warn "检测到 binder_linux-dkms（旧 DKMS 模块），Rust binder 已替代它"
+  sudo pacman -Rns --noconfirm binder_linux-dkms || true
+  sudo rm -f /etc/modules-load.d/binder_linux.conf
+  ok "binder_linux-dkms 已卸载"
+else
+  info "未安装 binder_linux-dkms，跳过"
+fi
+
+# ── Step 5: 初始化 Waydroid ─────────────────
+section "5/6 — 初始化 Waydroid 镜像"
+
+if sudo waydroid status 2>&1 | grep -q 'initialized'; then
+  ok "Waydroid 已初始化，跳过"
+else
+  echo
+  echo -e "  选择 Android 镜像类型:"
+  echo
+  echo -e "  ${CYAN}1${NC}) 带 Google Play 服务（推荐，大部分游戏需要）"
+  echo -e "  ${CYAN}2${NC}) 纯 AOSP（轻量，需自行侧载 APK）"
+  echo
+  read -rp "  请选择 [1/2，默认 1]: " gapps_choice
+  gapps_choice=${gapps_choice:-1}
+
+  echo
+  info "正在下载 Android 镜像（约 1~2GB，取决于网络速度）..."
+  if [ "$gapps_choice" = "2" ]; then
+    sudo waydroid init || fail "waydroid init 失败"
+  else
+    sudo waydroid init -s GAPPS || fail "waydroid init (GAPPS) 失败"
+  fi
+  ok "Waydroid 初始化完成"
+fi
+
+# ── Step 6: 重启容器服务 ────────────────────
+section "6/6 — 重启容器服务"
+
+sudo systemctl enable --now waydroid-container 2>/dev/null || true
+sudo systemctl restart waydroid-container || warn "容器服务重启异常"
+sleep 2
+ok "容器服务已重启"
+
+# ── 完成 ─────────────────────────────────────
+section "✅ Waydroid 环境搭建完成！"
+echo
+echo -e "  ${GREEN}启动 Waydroid:${NC}"
+echo -e "    ${CYAN}waydroid session start${NC}"
+echo -e "    或: ${CYAN}waydroid show-full-ui &${NC}"
+echo
+echo -e "  ${GREEN}安装 APK:${NC}"
+echo -e "    ${CYAN}waydroid app install path/to/game.apk${NC}"
+echo
+echo -e "  ${GREEN}快捷键:${NC}"
+echo -e "    ${CYAN}Alt+F1${NC}  切换全屏/窗口"
+echo -e "    ${CYAN}Alt+F7${NC}  窗口菜单"
+echo
+echo -e "  ${GREEN}提示:${NC}"
+echo -e "    • 关掉 FlClash TUN 再玩游戏（代理会导致部分游戏连不上）"
+echo -e "    • 如果 Waydroid 窗口无响应，重启容器: ${CYAN}sudo systemctl restart waydroid-container${NC}"
+echo
